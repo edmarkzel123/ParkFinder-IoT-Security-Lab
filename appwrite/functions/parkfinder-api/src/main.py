@@ -6,6 +6,7 @@ clients only need their API base URL changed after the Appwrite deployment.
 from __future__ import annotations
 
 import json
+import hmac
 import math
 import os
 import re
@@ -210,12 +211,18 @@ def _admin_profile(admin: dict[str, Any]) -> dict[str, Any]:
 
 def _current_admin(headers: dict[str, str]) -> dict[str, Any]:
     auth = headers.get("authorization", "")
-    token = auth.removeprefix("Bearer ").strip()
-    if not token or not JWT_SECRET:
+    match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)", auth)
+    if not match or not JWT_SECRET:
         raise ApiError(401, "Could not validate credentials")
     try:
-        subject = jwt.decode(token, JWT_SECRET, algorithms=["HS256"]).get("sub")
-    except JWTError as exc:
+        claims = jwt.decode(match.group(1), JWT_SECRET, algorithms=["HS256"],
+                            options={"require_exp": True, "require_sub": True})
+        subject, expiry = claims.get("sub"), claims.get("exp")
+        if (not isinstance(subject, str) or not re.fullmatch(r"[1-9][0-9]*", subject)
+                or type(expiry) not in (int, float) or not math.isfinite(expiry)
+                or expiry <= datetime.now(timezone.utc).timestamp()):
+            raise ApiError(401, "Could not validate credentials")
+    except (JWTError, TypeError, ValueError, OverflowError) as exc:
         raise ApiError(401, "Could not validate credentials") from exc
     admin = _get("admins", subject)
     if not admin or admin.get("is_deleted") or not admin.get("is_active", True):
@@ -315,6 +322,46 @@ def _snapshot(facility_id: int) -> dict[str, Any]:
                                   "captured_at": _now()})
 
 
+def _validate_ingest(body: dict[str, Any]) -> tuple[int, dict[str, Any] | None, list[tuple[dict[str, Any], bool, float]]]:
+    """Validate the entire batch before writing any row (activity-only control)."""
+    fid = body.get("facility_id")
+    if type(fid) is not int or fid < 1:
+        raise ApiError(422, "facility_id must be a positive integer")
+    _facility(fid)
+    camera_id = body.get("camera_id")
+    camera = None
+    if camera_id is not None:
+        if type(camera_id) is not int or camera_id < 1:
+            raise ApiError(422, "camera_id must be a positive integer")
+        camera = _get("cameras", camera_id)
+        if not camera or camera.get("facility_id") != fid:
+            raise ApiError(422, "Camera must belong to the selected facility")
+    camera_status = body.get("camera_status", "online")
+    if not isinstance(camera_status, str) or camera_status not in {"online", "offline", "error"}:
+        raise ApiError(422, "Invalid camera_status")
+    detections = body.get("slots")
+    if not isinstance(detections, list) or not 1 <= len(detections) <= 500:
+        raise ApiError(422, "slots must contain between 1 and 500 detections")
+    slots = _list("slots", [_query("equal", "facility_id", fid)])
+    by_number = {s.get("slot_number"): s for s in slots}
+    seen, validated = set(), []
+    for detection in detections:
+        if not isinstance(detection, dict):
+            raise ApiError(422, "Each detection must be an object")
+        number = detection.get("slot_number")
+        occupied, confidence = detection.get("is_occupied"), detection.get("confidence")
+        if not isinstance(number, str) or not number or number not in by_number or number in seen:
+            raise ApiError(422, "Slot must be known and unique within its facility batch")
+        if type(occupied) is not bool:
+            raise ApiError(422, "is_occupied must be a JSON boolean")
+        if (type(confidence) not in (int, float) or not math.isfinite(confidence)
+                or not 0 <= confidence <= 1):
+            raise ApiError(422, "confidence must be a finite number between 0 and 1")
+        seen.add(number)
+        validated.append((by_number[number], occupied, float(confidence)))
+    return fid, camera, validated
+
+
 def _run(method: str, path: str, query: dict[str, str], headers: dict[str, str], body: dict[str, Any]) -> tuple[Any, int]:
     path = re.sub(r"^/api/v1", "", path.rstrip("/")) or "/"
 
@@ -395,21 +442,15 @@ def _run(method: str, path: str, query: dict[str, str], headers: dict[str, str],
         return _admin_profile(_current_admin(headers)), 200
 
     if method == "POST" and path == "/ingest/slot-status":
-        if not AI_INGEST_API_KEY or headers.get("x-api-key") != AI_INGEST_API_KEY:
+        supplied_key = headers.get("x-api-key", "")
+        if (not AI_INGEST_API_KEY or not isinstance(supplied_key, str)
+                or not hmac.compare_digest(supplied_key.encode(), AI_INGEST_API_KEY.encode())):
             raise ApiError(401, "Invalid AI ingest API key")
-        fid = int(body.get("facility_id", 0))
-        _facility(fid)
+        fid, camera, validated = _validate_ingest(body)
         camera_id = body.get("camera_id")
         now = _now()
-        slots = _list("slots", [_query("equal", "facility_id", fid)])
-        slots_by_number = {s.get("slot_number"): s for s in slots}
         updated = 0
-        for detection in body.get("slots", []):
-            slot = slots_by_number.get(detection.get("slot_number"))
-            if not slot:
-                continue
-            occupied = bool(detection.get("is_occupied"))
-            confidence = float(detection.get("confidence", 0))
+        for slot, occupied, confidence in validated:
             _update("slots", slot["$id"], {"is_occupied": occupied, "confidence": confidence, "last_seen_at": now})
             _create("records", {"slot_id": _id(slot), "status": "occupied" if occupied else "available", "timestamp": now})
             if bool(slot.get("is_occupied")) != occupied:
@@ -418,10 +459,8 @@ def _run(method: str, path: str, query: dict[str, str], headers: dict[str, str],
                      {"event_type": "vehicle_entry" if occupied else "vehicle_exit", "slot_number": slot["slot_number"],
                       "status": label, "confidence": confidence}, camera_id)
             updated += 1
-        if camera_id is not None:
-            camera = _get("cameras", camera_id)
-            if camera:
-                _update("cameras", camera_id, {"status": body.get("camera_status", "online"), "last_heartbeat_at": now})
+        if camera is not None:
+            _update("cameras", camera_id, {"status": body.get("camera_status", "online"), "last_heartbeat_at": now})
         snapshot = _snapshot(fid)
         _log(fid, f"AI processor updated {updated} slots", {"event_type": "ai_update", "updated_slots": updated,
              "camera_status": body.get("camera_status", "online")}, camera_id)

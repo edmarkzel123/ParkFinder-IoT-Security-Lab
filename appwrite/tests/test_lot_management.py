@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 
@@ -52,7 +53,7 @@ class LotManagementTests(unittest.TestCase):
         return copy.deepcopy(rows[rid])
 
     def call(self, method, path, body=None, user=1):
-        token = api.jwt.encode({"sub": str(user)}, api.JWT_SECRET, algorithm="HS256")
+        token = api.jwt.encode({"sub": str(user), "exp": datetime.now(timezone.utc) + timedelta(minutes=5)}, api.JWT_SECRET, algorithm="HS256")
         return api._run(method, "/api/v1" + path, {}, {"authorization": "Bearer " + token}, body or {})
 
     def rejects(self, code, method, path, body=None, user=1):

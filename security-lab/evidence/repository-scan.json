@@ -1,0 +1,7 @@
+{
+  "status": "Pass",
+  "scope": "staged files and all reachable commits",
+  "patterns": "Appwrite server key format, GitHub tokens, PEM private keys",
+  "limitations": "Pattern-based review is not an exhaustive secret audit. Dev example credentials remain test-only.",
+  "excluded": "actual .env, keystore, output, tmp and compiled Expo export"
+}

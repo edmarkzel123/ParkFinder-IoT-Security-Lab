@@ -1,8 +1,7 @@
 {
   "expo": {
-    "name": "ParkFinder",
-    "slug": "parkfinder-driver",
-    "owner": "kobebrentoy",
+    "name": "ParkFinder Security Lab",
+    "slug": "parkfinder-security-lab",
     "version": "0.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "light",
@@ -19,10 +18,6 @@
       "expo-asset",
       "expo-font"
     ],
-    "extra": {
-      "eas": {
-        "projectId": "dc033604-d24a-4cb8-9752-39acf4c69d7a"
-      }
-    }
+    "extra": {}
   }
 }
